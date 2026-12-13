@@ -17,6 +17,7 @@ import {
   doc,
   getDoc,
   getFirestore,
+  getDocsFromServer,
   onSnapshot,
   query,
   serverTimestamp,
@@ -357,7 +358,10 @@ async function seedDraftParticipants() {
   }
 }
 
+let fetchMarks = null;
+$('#refreshMarks').onclick = () => fetchMarks?.();
 function clearSubscriptions() {
+  fetchMarks = null;
   state.unsubscribers.forEach(unsubscribe => unsubscribe());
   state.unsubscribers = [];
 }
@@ -476,7 +480,23 @@ function subscribeToData() {
   const uid = state.firebaseUser.uid;
   state.syncDate = iso(dateAt(0));
 
+  const refreshers = [];
   function listen(key, source, receive) {
+    if (isAdmin() && ['availability','responses'].includes(key)) {
+      let revision = 0;
+      const apply = receive;
+      receive = snapshot => { revision++; return apply(snapshot); };
+      refreshers.push(async () => {
+        const version = revision;
+        const snapshot = await getDocsFromServer(source);
+        if (state.firebaseUser?.uid !== uid || version !== revision || !state.unsubscribers.length) return;
+        state.ready.add(key);
+        failures.delete(key);
+        state.notificationSnapshots[key] = false;
+        receive(snapshot);
+        syncNotice();
+      });
+    }
     state.unsubscribers.push(onSnapshot(source, { includeMetadataChanges: true }, async snapshot => {
       if (state.firebaseUser?.uid !== uid || (snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites)) return;
       if (!snapshot.metadata.fromCache) state.ready.add(key);
@@ -504,6 +524,7 @@ function subscribeToData() {
     }
     applyUser();
     seedDraftParticipants();
+    renderAdminAvailabilityBoard();
     renderWeekBuilder();
     renderSlots();
     renderCalendar();
@@ -519,9 +540,15 @@ function subscribeToData() {
     : query(collection(db, 'availability'), where('userId', '==', uid));
   listen('availability', availabilitySource,
     snapshot => {
-      state.allAvailability = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
+      state.allAvailability = snapshot.docs.map(item => {
+        const data = item.data();
+        const key = item.id?.match(/^(.+)_(\d{4}-\d{2}-\d{2})$/);
+        return { ...data, id: item.id, userId: data.userId || key?.[1], date: data.date || key?.[2] };
+      });
       state.availability = Object.fromEntries(state.allAvailability.filter(item => item.userId === uid).map(item => [item.date, item]));
       renderAdminAvailabilityBoard();
+      renderMatches();
+      renderPlanner();
       renderCalendar();
       renderTeam();
       renderEvents();
@@ -534,7 +561,8 @@ function subscribeToData() {
 
   listen('slots', collection(db, 'slots'), snapshot => {
     const previousSlots = state.slots;
-    state.slots = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
+    state.slots = snapshot.docs.map(item => ({ ...item.data(), id: item.id }));
+    renderAdminAvailabilityBoard();
     notifySlotSnapshot(snapshot, previousSlots);
     renderCalendar();
     renderSlots();
@@ -549,8 +577,10 @@ function subscribeToData() {
     ? collection(db, 'responses')
     : query(collection(db, 'responses'), where('userId', '==', uid));
   listen('responses', responsesSource, snapshot => {
+    state.responses = snapshot.docs.map(item => ({ ...item.data(), id: item.id }));
+    renderAdminAvailabilityBoard();
+    renderMatches();
     notifyAdminSnapshot('responses', snapshot);
-    state.responses = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
     renderSlots();
     renderMatches();
     renderArchive();
@@ -606,7 +636,22 @@ function subscribeToData() {
     renderWeekBuilder();
   });
 
-  // Старые локальные наброски больше не переносим в облако.
+  fetchMarks = async () => {
+    if (!isAdmin() || $('#refreshMarks').disabled) return;
+    setBusy($('#refreshMarks'), true);
+    try {
+      await Promise.all(refreshers.map(refresh => refresh()));
+      if (state.firebaseUser?.uid === uid) toast('Отметки и ответы обновлены');
+    } catch (error) {
+      toast(readableError(error));
+    } finally { setBusy($('#refreshMarks'), false); }
+  };
+  if (isAdmin()) {
+    const timer = setTimeout(() => {
+      if (!state.ready.has('availability') || !state.ready.has('responses')) fetchMarks?.();
+    }, 10000);
+    state.unsubscribers.push(() => clearTimeout(timer));
+  }
 }
 
 function showApp() {
@@ -1093,12 +1138,201 @@ for (const [day, input] of Object.entries(daySwitches)) {
   };
 }
 
+
+// Drafts stay on this admin's device. Only the final batch is visible to members.
+const modes = ['Баланс', 'Явка', 'Компактно'];
+const planner = $('#planner');
+const draftBody = $('#draftBody');
+const draftKey = () => 'sbor-plan:' + state.firebaseUser.uid + ':' + currentBuilderWeekKeys()[0];
+const readPlan = () => readLocalJson(draftKey(), null);
+const matchesPreset = (slot, p) => slot.presetId === p.id || (!slot.presetId && slot.title === p.name);
+const stamp = slot => [slot.presetId, slot.date, slot.from, slot.to].join('|');
+const weekBase = () => state.slots.filter(slot => currentBuilderWeekKeys().includes(slot.date));
+const clockText = n => String(Math.floor(n / 60)).padStart(2, '0') + ':' + String(n % 60).padStart(2, '0');
+const sameRoom = (a,b) => !a || !b || [a,b].includes('Место уточняется') || a.trim().toLowerCase() === b.trim().toLowerCase();
+function collision(slot, other) {
+  return slot.date === other.date && slot.from < other.to && slot.to > other.from &&
+    (sameRoom(slot.place, other.place) || slot.participantIds.some(id => rawSlotParticipantIds(other).includes(id)));
+}
+
+function buildVariant(plan, mode, base) {
+  const keys = currentBuilderWeekKeys().filter(day => day >= iso(dateAt(0)) && day <= iso(dateAt(13)) && rehearsalDay(day));
+  const result = [...plan.pins];
+  const occupied = [...base, ...result];
+  const missing = [];
+  const active = new Set(state.profiles.filter(p => isParticipant(p) && !p.disabled).map(p => p.id));
+  const marks = new Map(state.allAvailability.map(m => [m.userId + ':' + m.date, m]));
+  const tasks = state.presets.filter(p => weeklyTarget(p) && !plan.skip.includes(p.id)).map(p => {
+    const ids = (p.participantIds || []).filter(id => active.has(id));
+    const history = state.slots.filter(s => matchesPreset(s,p) && s.date >= iso(dateAt(-21)) && s.date < iso(dateAt(0)));
+    const show = shows.find(s => s.name === p.production && s.date >= iso(dateAt(0)) && s.date <= iso(dateAt(14)));
+    const weight = ({high: 30, low: -30}[p.priority] || 0) + ids.length + (show ? 15 : 0) - history.length;
+    return {p, ids, history, weight};
+  }).sort((a,b) => b.weight - a.weight);
+  for (const {p,ids,history} of tasks) {
+    const duration = Number(p.duration || 60);
+    let need = weeklyTarget(p) - occupied.filter(s => matchesPreset(s,p)).length;
+    while (need > 0) {
+      let best = null, top = -Infinity;
+      for (const date of keys) {
+        const daily = occupied.filter(s => s.date === date);
+        if (!ids.length || daily.some(s => matchesPreset(s,p))) continue;
+        const related = daily.filter(s => ids.some(id => rawSlotParticipantIds(s).includes(id)));
+        const familiar = history.filter(s => new Date(s.date + 'T12:00').getDay() === new Date(date + 'T12:00').getDay());
+        const dayMarks = ids.map(id => marks.get(id + ':' + date));
+        const starts = new Set();
+        for (let n = plan.start; n + duration <= plan.end; n += 15) starts.add(n);
+        dayMarks.forEach(m => availabilityIntervals(m).forEach(i => { if (i.from) starts.add(minutesFromTime(i.from)); }));
+        for (const n of starts) {
+          if (n < plan.start || n + duration > plan.end || !duration) continue;
+          const slot = {presetId:p.id, title:p.name, production:p.production || 'Общее', place:p.place || 'Место уточняется',
+            participantIds:ids, participantIdsOverridden:true, date, from:clockText(n), to:clockText(n+duration)};
+          if (new Date(date+'T'+slot.from) <= new Date() || daily.some(s => collision(slot,s)) || plan.avoid.includes(stamp(slot))) continue;
+          const free = dayMarks.filter(m => m?.status === 'free' || (m?.status === 'limited' && availabilityIntervals(m).some(i =>
+            (!i.from || i.from <= slot.from) && (!i.to || i.to >= slot.to)))).length;
+          if (!free || dayMarks.some(m => m && m.status !== 'none' && m.status !== 'free' &&
+              !(m.status === 'limited' && availabilityIntervals(m).some(i => (!i.from || i.from <= slot.from) && (!i.to || i.to >= slot.to))))) continue;
+          const gap = Math.min(180, ...related.map(s => Math.max(minutesFromTime(s.from)-n-duration,n-minutesFromTime(s.to))));
+          const habit = familiar.length * 3 + (history.some(s => s.from === slot.from) ? 4 : 0);
+          const score = free / ids.length * [100,1000,60][mode] + habit - Math.abs(n-960)/60
+            - gap / [20,45,5][mode] - daily.length * [4,1,-2][mode] + (plan.round ? Math.random()*6 : 0);
+          if (score > top) { top = score; best = slot; }
+        }
+      }
+      if (!best) { missing.push(p.name + ' × ' + need); break; }
+      result.push(best);
+      occupied.push(best);
+      need--;
+    }
+  }
+  return {slots:result.sort((a,b)=>(a.date+a.from).localeCompare(b.date+b.from)), missing};
+}
+
+function rebuild(plan) {
+  const base = weekBase();
+  plan.variants = modes.map((_,i) => buildVariant(plan,i,base));
+  savePlan(plan);
+}
+function savePlan(plan) {
+  try { localStorage.setItem(draftKey(), JSON.stringify(plan)); }
+  catch { return toast('Браузер не смог сохранить черновик'); }
+  renderPlanner();
+}
+function draftIssue(slot, other) {
+  if (!rehearsalDay(slot.date) || new Date(slot.date+'T'+slot.from) <= new Date()) return 'День выключен или время прошло';
+  if (other.some(s => s !== slot && collision(slot,s))) return 'Пересечение по залу или составу';
+  const p = state.presets.find(p => p.id === slot.presetId);
+  if (!p || slotParticipants({participantIds:p.participantIds}).map(p=>p.id).sort().join() !== [...slot.participantIds].sort().join()
+      || Number(p.duration || 60) !== minutesFromTime(slot.to)-minutesFromTime(slot.from) || (p.place || 'Место уточняется') !== slot.place) return 'Изменился пресет';
+  if (other.filter(s => matchesPreset(s,p)).length > weeklyTarget(p)) return 'Недельная цель уже выполнена';
+  if (slot.participantIds.some(id => ['limited','busy'].includes(effectiveSlotAnswer(slot,id).status))) return 'Изменилась доступность';
+  return '';
+}
+let publishing = false;
+function renderPlanner() {
+  if (!isAdmin()) return;
+  const plan = readPlan();
+  $('#draftBadge').textContent = plan ? 'Черновик' : 'Собрать →';
+  if (!planner.open || publishing) return;
+  const base = weekBase();
+  const ready = ['profiles','availability','slots','presets','shows'].every(k => state.ready.has(k) && !failures.has(k));
+  if (!ready) { draftBody.textContent = 'Для сборки нужны отметки, составы и расписание из облака.'; return; }
+  const dates = currentBuilderWeekKeys();
+  const intro = '<p>Уже в сетке: ' + base.length + '. Эти блоки не двигаются. Черновик виден только на этом устройстве.</p>';
+  if (dates[6] < iso(dateAt(0)) || dates[0] > iso(dateAt(13))) {
+    draftBody.innerHTML = '<p>Выберите текущую или следующую неделю.</p>'; return;
+  }
+  if (!plan) {
+    if ($('#planFrom') && draftBody.dataset.week === dates[0] && draftBody.dataset.count === String(base.length)) return;
+    draftBody.dataset.count = String(base.length);
+    draftBody.dataset.week = dates[0];
+    draftBody.innerHTML = intro + '<div class="plan-hours"><label>Начало<input type="time" id="planFrom" value="10:00"></label><label>Конец<input type="time" id="planTo" value="21:00"></label></div><button class="primary wide" data-plan="build">Собрать три варианта</button><p>Только на дни с отметками. Без указания зала параллельные репетиции не ставим.</p>';
+    return;
+  }
+  const {slots,missing} = plan.variants[plan.mode];
+  const all = [...base,...slots];
+  const issues = slots.map(s => draftIssue(s,all));
+  let free = 0, total = 0, last = '';
+  const rows = slots.map((s,i) => {
+    const pin = plan.pins.some(t=>stamp(t)===stamp(s));
+    const heading = last === s.date ? '' : '<h4>'+niceDate(s.date)+'</h4>';
+    last = s.date;
+    const people = slotParticipants(s);
+    const names = people.map(p => {
+      const status = effectiveSlotAnswer(s,p.id).status;
+      total++; if (status==='free') free++;
+      return safeText(p.name) + ({free:' ✓',none:' ?',busy:' ×',limited:' ~'}[status] || ' ?');
+    });
+    return heading + `<article class="plan-row ${pin?'locked':''}"><div><b>${s.from}–${s.to} · ${safeText(s.title)}</b><small>${safeText(s.place)} · ${names.join(', ')}</small></div>
+      <button data-plan="pin" data-i="${i}" aria-pressed="${pin}">${pin?'✓ Закреплено':'Закрепить'}</button>
+      ${issues[i]?'<strong>'+issues[i]+'</strong>':''}
+      ${pin?'':'<div class="plan-tools"><button data-plan="move" data-i="'+i+'">Другое время</button><button data-plan="skip" data-i="'+i+'">Пропустить пресет</button></div>'}</article>`;
+  }).join('');
+  draftBody.innerHTML = intro + '<div class="plan-tabs">' + modes.map((m,i)=>`<button data-plan="mode" data-i="${i}" aria-pressed="${i===plan.mode}">${m}</button>`).join('') +
+    `</div><p><b>Новых: ${slots.length} · Закреплено: ${plan.pins.length}</b><br>Свободны: ${free} из ${total} по всем блокам · ? — нет ответа</p>
+    <details><summary>Уже в расписании · ${base.length}</summary>${base.sort((a,b)=>(a.date+a.from).localeCompare(b.date+b.from)).map(s=>'<p>'+niceDate(s.date)+' · '+safeText(s.from)+' '+safeText(s.title)+'</p>').join('')}</details>
+    ${rows || '<p>Нет новых блоков. Проверьте составы, отметки и цели пресетов.</p>'}
+    ${missing.length?'<p>Не удалось разместить: '+safeText(missing.join(', '))+'</p>':''}
+    ${plan.skip.length || plan.avoid.length?'<button data-plan="restore">Вернуть пропуски и время</button>':''}
+    <button data-plan="reset">Удалить черновик</button>
+    <div class="plan-actions"><button class="secondary" data-plan="rebuild">Пересобрать</button><button class="primary" data-plan="publish" ${!slots.length||issues.some(Boolean)?'disabled':''}>Опубликовать · ${slots.length}</button></div>`;
+}
+planner.ontoggle = renderPlanner;
+draftBody.onclick = async event => {
+  const button = event.target.closest('[data-plan]');
+  if (!button || publishing || !isAdmin()) return;
+  const action = button.dataset.plan, index = Number(button.dataset.i);
+  const key = draftKey();
+  if (action === 'build') {
+    const start = minutesFromTime($('#planFrom').value), end = minutesFromTime($('#planTo').value);
+    if (start === null || !end || end <= start) return toast('Проверьте рабочие часы');
+    return rebuild({start,end,pins:[],skip:[],avoid:[],mode:0,round:0});
+  }
+  const plan = readPlan();
+  if (!plan) return renderPlanner();
+  const slots = plan.variants[plan.mode].slots, slot = slots[index];
+  if (action === 'mode') { plan.mode=index; return savePlan(plan); }
+  if (action === 'reset') {
+    if (confirm('Удалить только этот черновик вместе с закреплениями?')) { localStorage.removeItem(key); renderPlanner(); }
+    return;
+  }
+  if (action === 'publish') {
+    if (!slots.length || failures.size || slots.some(s=>draftIssue(s,[...weekBase(),...slots]))) return toast('Проверьте изменения и пересоберите неделю');
+    if (!confirm('Добавить в общее расписание: '+slots.length+'? Участники увидят новые репетиции.')) return;
+    publishing=true;
+    draftBody.inert=true;
+    button.textContent='Публикуем…';
+    try {
+      const batch = writeBatch(db);
+      for (const s of slots) batch.set(doc(collection(db,'slots')), {...s,createdBy:state.firebaseUser.uid,createdAt:serverTimestamp()});
+      await batch.commit();
+      localStorage.removeItem(key);
+      toast('Репетиции опубликованы');
+    } catch (error) { toast(readableError(error)); }
+    finally { publishing=false; draftBody.inert=false; renderPlanner(); }
+    return;
+  }
+  if (action === 'pin') {
+    const found = plan.pins.findIndex(t=>stamp(t)===stamp(slot));
+    if (found>=0) plan.pins.splice(found,1); else plan.pins.push(slot);
+    const current = plan.variants[plan.mode];
+    plan.variants = modes.map((_,i)=> i===plan.mode ? current : buildVariant(plan,i,weekBase()));
+    return savePlan(plan);
+  }
+  if (action === 'move') plan.avoid.push(stamp(slot));
+  if (action === 'skip') plan.skip.push(slot.presetId);
+  if (action === 'restore') { plan.skip=[]; plan.avoid=[]; }
+  plan.round++;
+  rebuild(plan);
+};
+
 function renderWeekBuilder() {
   if (!isAdmin() || !$('#weekBuilder')) return;
   for (const [day, input] of Object.entries(daySwitches)) {
     input.checked = !!state.extraDays[day];
     input.disabled = !state.ready.has('profiles');
   }
+  renderPlanner();
   renderSundayProposals();
   const dates = builderWeekDates();
   if (!state.builderDate || !dates.some(date => iso(date) === state.builderDate)
@@ -1338,11 +1572,18 @@ function renderMatches() {
   }).join('')}</div></article>`).join('') : '<div class="empty-state">Пересечения появятся после создания слотов.</div>';
 }
 
+function safeText(value) {
+  const node = document.createElement('span');
+  node.textContent = String(value ?? '');
+  return node.innerHTML.replaceAll('"', '&quot;');
+}
+
 function renderAdminAvailabilityBoard() {
   const board = $('#adminAvailabilityBoard');
   const hints = $('#castFreeHints');
   if (!board || !hints || !isAdmin()) return;
   if (!state.ready.has('availability') || !state.ready.has('profiles')) {
+    $('#markCount').textContent = '';
     board.textContent = 'Ожидаем отметки из облака…';
     hints.textContent = '';
     return;
@@ -1352,6 +1593,23 @@ function renderAdminAvailabilityBoard() {
   const statusFor = (userId, date) => state.allAvailability.find(item => item.userId === userId && item.date === date);
   const symbols = { free: '✓', limited: '~', busy: '×', none: '·' };
   const words = { free: 'свободен', limited: 'частично', busy: 'занят', none: 'не отмечено' };
+  const answers = new Map();
+  const bySlot = new Map(state.slots.map(slot => [slot.id, slot]));
+  const people = new Set(participants.map(p => p.id));
+  const counts = new Set();
+  for (const response of state.responses) {
+    const slot = bySlot.get(response.slotId);
+    if (!slot || !dates.includes(slot.date) || !people.has(response.userId) || !words[response.status]) continue;
+    const key = response.userId + ':' + slot.date;
+    if (!answers.has(key)) answers.set(key, []);
+    answers.get(key).push({ from: slot.from, status: response.status });
+    counts.add(response.userId);
+  }
+  for (const mark of state.allAvailability) {
+    if (dates.includes(mark.date) && people.has(mark.userId)) counts.add(mark.userId);
+  }
+  $('#markCount').textContent = 'Есть отметки: ' + counts.size + ' из ' + participants.length + ' · Время под отметкой — ответ на отдельную репетицию';
+  board.innerHTML = participants.length ? `<table class="availability-board"><thead><tr><th>Участник</th>${dates.map(date => `<th>${ruDays[new Date(`${date}T12:00:00`).getDay()]}<b>${new Date(`${date}T12:00:00`).getDate()}</b></th>`).join('')}</tr></thead><tbody>${participants.map(profile => `<tr><th>${safeText(profile.name)}</th>${dates.map(date => { const value = statusFor(profile.id, date); const status = value?.status || 'none'; const range = safeText(formatIntervals(value)); const replies = (answers.get(profile.id + ":" + date) || []).sort((a,b) => String(a.from).localeCompare(b.from)).map(reply => `<span class="slot-reply board-${reply.status}">${safeText(reply.from)} ${symbols[reply.status]}</span>`).join(""); return `<td class="board-${status}" title="${safeText(profile.name)}: ${words[status]}${range ? `, ${range}` : ''}"><b>${symbols[status]}</b>${range ? `<small>${range}</small>` : ''}${replies}</td>`; }).join('')}</tr>`).join('')}</tbody></table>` : '<div class="empty-state">Зарегистрированных участников пока нет.</div>';
   const timeToMinutes = value => {
     if (typeof value !== 'string' || !value) return null;
     const [hours, minutes] = value.split(':').map(Number);
@@ -1389,7 +1647,7 @@ function renderAdminAvailabilityBoard() {
     const range = fullDay ? 'весь день' : item.windows.map(window => `${minutesToTime(window.start)}–${minutesToTime(window.end)}`).join(' · ');
     return `<span class="${fullDay ? '' : 'time-overlap'}">✓ «${item.name}»: ${niceDate(item.date)}, ${range}</span>`;
   }).join('') : '<small>Подсказки появятся, когда у всего состава спектакля или пресета найдётся общее свободное время.</small>';
-  board.innerHTML = participants.length ? `<table class="availability-board"><thead><tr><th>Участник</th>${dates.map(date => `<th>${ruDays[new Date(`${date}T12:00:00`).getDay()]}<b>${new Date(`${date}T12:00:00`).getDate()}</b></th>`).join('')}</tr></thead><tbody>${participants.map(profile => `<tr><th>${profile.name}</th>${dates.map(date => { const value = statusFor(profile.id, date); const status = value?.status || 'none'; const range = formatIntervals(value); return `<td class="board-${status}" title="${profile.name}: ${words[status]}${range ? `, ${range}` : ''}"><b>${symbols[status]}</b>${range ? `<small>${range}</small>` : ''}</td>`; }).join('')}</tr>`).join('')}</tbody></table>` : '<div class="empty-state">Зарегистрированных участников пока нет.</div>';
+
 }
 
 function renderEvents() {
@@ -2141,6 +2399,10 @@ onAuthStateChanged(auth, async user => {
   clearSubscriptions();
   clearInterval(state.reminderTimer);
   state.reminderTimer = null;
+  $('#planner').open = false;
+  state.builderWeekOffset = new Date().getDay() === 0 ? 1 : 0;
+  state.builderDate = null;
+  $('#draftBody').replaceChildren();
   state.ready.clear();
   failures.clear();
   state.extraDays = {};

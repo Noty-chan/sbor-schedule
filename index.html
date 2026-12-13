@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Prata&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=20261213-1">
+  <link rel="stylesheet" href="styles.css?v=20261213-2">
 </head>
 <body>
   <div class="grain"></div>
@@ -111,8 +111,12 @@
             <label><input id="allowSunday" type="checkbox" role="switch">Воскресенье</label>
             <p>В выключенные дни новые слоты не ставятся. Уже назначенные остаются в расписании.</p>
           </details>
-          <section class="sunday-proposals"><div class="day-schedule-heading"><div><p class="eyebrow dark">АВТОМАТИЧЕСКИ ПО ВОСКРЕСЕНЬЯМ</p><h2>Предложения на неделю</h2></div><span id="proposalWeekLabel"></span></div><div id="sundayProposalList" class="proposal-list"></div></section>
+          <details class="quick-proposals"><summary>Воскресные предложения</summary><section class="sunday-proposals"><div class="day-schedule-heading"><div><p class="eyebrow dark">АВТОМАТИЧЕСКИ ПО ВОСКРЕСЕНЬЯМ</p><h2>Предложения на неделю</h2></div><span id="proposalWeekLabel"></span></div><div id="sundayProposalList" class="proposal-list"></div></section></details>
           <div class="week-switcher"><button id="previousWeek" class="icon-button">←</button><strong id="builderWeekLabel"></strong><button id="nextWeek" class="icon-button">→</button></div>
+          <details id="planner" class="planner">
+            <summary>✦ Конструктор недели <small id="draftBadge"></small></summary>
+            <div id="draftBody"></div>
+          </details>
           <div id="builderDays" class="builder-days"></div>
           <div class="builder-time-row"><label>Следующий слот с <input id="builderTime" type="time" value="14:00"></label><span>После добавления время сдвинется автоматически</span></div>
           <div class="preset-heading"><h2>Пресеты</h2><button id="addPreset" class="text-button">+ Новый пресет</button></div>
@@ -126,8 +130,8 @@
 
       <section id="matchesPage" class="page">
         <div class="intro-row"><div><p class="eyebrow dark">ГОТОВНОСТЬ СОСТАВОВ</p><h1>Ответы участников</h1><p class="subtitle">По каждому блоку видно, кто может, кто сомневается и кто ещё не ответил.</p></div></div>
+        <section class="availability-board-section"><div class="section-title"><div><p class="eyebrow dark">БЛИЖАЙШИЕ 14 ДНЕЙ</p><h2>Доступность труппы</h2></div></div><button id="refreshMarks" class="text-button">↻ Обновить из Firebase</button><p id="markCount" class="subtitle"></p><div id="castFreeHints" class="cast-free-hints"></div><div id="adminAvailabilityBoard" class="availability-board-wrap"></div></section>
         <section class="pending-section"><div class="section-title"><div><p class="eyebrow dark">ТРЕБУЕТ ВНИМАНИЯ</p><h2>Кто ещё не ответил</h2></div></div><div id="pendingPeople" class="pending-people"></div></section>
-        <section class="availability-board-section"><div class="section-title"><div><p class="eyebrow dark">БЛИЖАЙШИЕ 14 ДНЕЙ</p><h2>Доступность труппы</h2></div></div><div id="castFreeHints" class="cast-free-hints"></div><div id="adminAvailabilityBoard" class="availability-board-wrap"></div></section>
         <div id="matchSummary" class="match-summary"></div>
         <div id="matchList" class="match-list"></div>
       </section>
@@ -287,6 +291,6 @@
   </div>
 
   <div id="toast" class="toast">Сохранено</div>
-  <script type="module" src="app.js?v=20261213-1"></script>
+  <script type="module" src="app.js?v=20261213-2"></script>
 </body>
 </html>
