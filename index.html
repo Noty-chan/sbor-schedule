@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Prata&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=20261001-2">
+  <link rel="stylesheet" href="styles.css?v=20261213-1">
 </head>
 <body>
   <div class="grain"></div>
@@ -49,7 +49,7 @@
           <button id="registerButton" type="button" class="primary wide">Зарегистрироваться</button>
           <p id="registerMessage" class="auth-message" role="alert" aria-live="polite"></p>
         </div>
-        <p class="demo-note">Аккаунт работает через Firebase; расписание пока сохраняется на этом устройстве.</p>
+        <p class="demo-note">Расписание и отметки синхронизируются через Firebase.</p>
       </div>
     </section>
   </div>
@@ -83,6 +83,7 @@
         </button>
       </header>
 
+      <div id="syncNotice" role="status" class="hidden"><span id="syncText"></span> <button class="text-button" id="retrySync">Повторить</button></div>
       <section id="schedulePage" class="page active">
         <div class="intro-row">
           <div><p class="eyebrow dark">БЛИЖАЙШИЕ 14 ДНЕЙ</p><h1>Быстрая отметка</h1><p class="subtitle">Нажимайте на день: один раз — свободен, два — с ограничениями, три — занят. Карандаш открывает точные настройки.</p></div>
@@ -105,6 +106,11 @@
         <div class="intro-row member-only"><div><p class="eyebrow dark">КОНКРЕТНОЕ ВРЕМЯ</p><h1>Слоты</h1><p class="subtitle">Ответьте по каждому времени отдельно — так администратор сразу увидит реальное пересечение.</p></div></div>
         <section id="weekBuilder" class="week-builder admin-only">
           <div class="builder-heading"><div><p class="eyebrow dark">БЫСТРОЕ РАСПИСАНИЕ</p><h1>Сетка недели</h1><p class="subtitle">Выберите день и время, затем тапните нужный пресет.</p></div><div class="builder-heading-actions"><button id="exportWeek" class="secondary">Скопировать неделю</button><button id="addSlot" class="secondary">+ Разовый слот</button></div></div>
+          <details class="week-settings"><summary>Настройки дней репетиций</summary>
+            <label><input id="allowThursday" type="checkbox" role="switch">Четверг</label>
+            <label><input id="allowSunday" type="checkbox" role="switch">Воскресенье</label>
+            <p>В выключенные дни новые слоты не ставятся. Уже назначенные остаются в расписании.</p>
+          </details>
           <section class="sunday-proposals"><div class="day-schedule-heading"><div><p class="eyebrow dark">АВТОМАТИЧЕСКИ ПО ВОСКРЕСЕНЬЯМ</p><h2>Предложения на неделю</h2></div><span id="proposalWeekLabel"></span></div><div id="sundayProposalList" class="proposal-list"></div></section>
           <div class="week-switcher"><button id="previousWeek" class="icon-button">←</button><strong id="builderWeekLabel"></strong><button id="nextWeek" class="icon-button">→</button></div>
           <div id="builderDays" class="builder-days"></div>
@@ -234,6 +240,8 @@
       <div class="slot-form">
         <label>Название<input id="presetName" type="text" placeholder="Репетиция медуз"></label>
         <div class="time-fields"><label>Длительность<select id="presetDuration"><option value="15">15 минут</option><option value="30">30 минут</option><option value="45">45 минут</option><option value="60" selected>1 час</option><option value="90">1,5 часа</option><option value="120">2 часа</option></select></label><label>Место<input id="presetPlace" type="text" placeholder="Зал"></label></div>
+        <label>Приоритет<select id="presetPriority"><option value="high">Высокий</option><option value="normal">Обычный</option><option value="low">Низкий</option></select></label>
+        <label>Как часто нужна репетиция<select id="presetFrequency"><option value="0">Только вручную</option><option value="1">Раз в неделю</option><option value="2">Дважды в неделю</option><option value="3">Трижды в неделю</option><option value="4">Четыре раза в неделю</option><option value="5">Пять раз в неделю</option></select></label>
         <label>Связать со спектаклем<select id="presetProduction"></select></label>
       </div>
       <div class="preset-people-heading"><strong>Участники</strong><span id="presetPeopleCount">0 выбрано</span></div>
@@ -279,6 +287,6 @@
   </div>
 
   <div id="toast" class="toast">Сохранено</div>
-  <script type="module" src="app.js?v=20261001-2"></script>
+  <script type="module" src="app.js?v=20261213-1"></script>
 </body>
 </html>

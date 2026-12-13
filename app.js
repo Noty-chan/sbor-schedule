@@ -106,6 +106,8 @@ const state = {
   profiles: [],
   availability: {},
   allAvailability: [],
+  ready: new Set(),
+  extraDays: {},
   slots: [],
   responses: [],
   presets: defaultPresets(),
@@ -447,12 +449,52 @@ async function migrateLocalAdminData() {
   localStorage.setItem('sbor-cloud-migrated-v1', new Date().toISOString());
 }
 
+function rehearsalDay(date) {
+  const day = new Date(date + 'T12:00:00').getDay();
+  return ![0, 4].includes(day) || state.extraDays[day] === true;
+}
+
+const sources = { profiles: 'участники', availability: 'отметки', slots: 'слоты', responses: 'ответы', presets: 'пресеты', shows: 'спектакли' };
+const failures = new Map();
+function syncNotice() {
+  const missing = Object.keys(sources).filter(key => !state.ready.has(key));
+  $('#syncNotice').classList.toggle('hidden', !missing.length && !failures.size);
+  $('#syncText').textContent = failures.size ? [...failures.values()].join(' · ')
+    : 'Загружаем: ' + missing.map(key => sources[key]).join(', ') + '…';
+  $('#copyWeek').disabled = !state.ready.has('availability');
+  $('#calendar').inert = !state.ready.has('availability');
+}
+function syncError(key, error) {
+  console.error(key, error);
+  failures.set(key, (sources[key] || 'Профиль') + ': ' + (error.code === 'permission-denied' ? 'нет доступа' : error.code === 'resource-exhausted' ? 'исчерпан лимит Firebase' : 'ошибка загрузки'));
+  syncNotice();
+}
+$('#retrySync').onclick = () => location.reload();
+
 function subscribeToData() {
   clearSubscriptions();
   const uid = state.firebaseUser.uid;
+  state.syncDate = iso(dateAt(0));
 
-  state.unsubscribers.push(onSnapshot(collection(db, 'profiles'), snapshot => {
-    state.profiles = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
+  function listen(key, source, receive) {
+    state.unsubscribers.push(onSnapshot(source, { includeMetadataChanges: true }, async snapshot => {
+      if (state.firebaseUser?.uid !== uid || (snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites)) return;
+      if (!snapshot.metadata.fromCache) state.ready.add(key);
+      failures.delete(key);
+      syncNotice();
+      try {
+        await receive(snapshot);
+      } catch (error) {
+        syncError(key, error);
+      }
+    }, error => syncError(key, error)));
+  }
+  listen('profiles', collection(db, 'profiles'), snapshot => {
+    state.profiles = snapshot.docs.map(item => {
+      const data = item.data();
+      return { ...data, id: item.id, name: String(data.name || data.email || 'Участник'), shows: Array.isArray(data.shows) ? data.shows : [] };
+    });
+    state.extraDays = state.profiles.find(profile => profile.id === BOOTSTRAP_ADMIN_UID)?.rehearsalDays || {};
     const ownProfile = state.profiles.find(profile => profile.id === uid);
     if (ownProfile) state.profile = ownProfile;
     if (state.profile?.disabled) {
@@ -462,33 +504,35 @@ function subscribeToData() {
     }
     applyUser();
     seedDraftParticipants();
+    renderWeekBuilder();
+    renderSlots();
+    renderCalendar();
     renderTeam();
     renderMatches();
     renderAdminAvailabilityBoard();
     renderShows();
     renderEvents();
-  }, error => toast(readableError(error))));
+  });
 
   const availabilitySource = isAdmin()
-    ? collection(db, 'availability')
+    ? query(collection(db, 'availability'), where('date', '>=', iso(dateAt(-63))), where('date', '<=', iso(dateAt(13))))
     : query(collection(db, 'availability'), where('userId', '==', uid));
-  state.unsubscribers.push(onSnapshot(
-    availabilitySource,
+  listen('availability', availabilitySource,
     snapshot => {
-      notifyAdminSnapshot('availability', snapshot);
       state.allAvailability = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
       state.availability = Object.fromEntries(state.allAvailability.filter(item => item.userId === uid).map(item => [item.date, item]));
+      renderAdminAvailabilityBoard();
       renderCalendar();
       renderTeam();
       renderEvents();
-      renderAdminAvailabilityBoard();
+      renderSundayProposals();
+      renderArchive();
+      notifyAdminSnapshot('availability', snapshot);
       renderSlots();
       renderMatches();
-    },
-    error => toast(readableError(error))
-  ));
+    });
 
-  state.unsubscribers.push(onSnapshot(collection(db, 'slots'), snapshot => {
+  listen('slots', collection(db, 'slots'), snapshot => {
     const previousSlots = state.slots;
     state.slots = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
     notifySlotSnapshot(snapshot, previousSlots);
@@ -499,20 +543,20 @@ function subscribeToData() {
     renderTeam();
     renderArchive();
     checkSlotReminders();
-  }, error => toast(readableError(error))));
+  });
 
   const responsesSource = isAdmin()
     ? collection(db, 'responses')
     : query(collection(db, 'responses'), where('userId', '==', uid));
-  state.unsubscribers.push(onSnapshot(responsesSource, snapshot => {
+  listen('responses', responsesSource, snapshot => {
     notifyAdminSnapshot('responses', snapshot);
     state.responses = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
     renderSlots();
     renderMatches();
     renderArchive();
-  }, error => toast(readableError(error))));
+  });
 
-  state.unsubscribers.push(onSnapshot(collection(db, 'presets'), async snapshot => {
+  listen('presets', collection(db, 'presets'), async snapshot => {
     if (snapshot.empty && isAdmin() && !state.seedingPresets) {
       state.seedingPresets = true;
       try {
@@ -526,11 +570,12 @@ function subscribeToData() {
     }
     state.presets = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
     renderWeekBuilder();
+    renderAdminAvailabilityBoard();
     renderSlots();
     renderMatches();
-  }, error => toast(readableError(error))));
+  });
 
-  state.unsubscribers.push(onSnapshot(collection(db, 'shows'), async snapshot => {
+  listen('shows', collection(db, 'shows'), async snapshot => {
     const cloudShows = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
     const obsoleteShows = cloudShows.filter(show => obsoleteShowIds.has(show.id));
     if (isAdmin() && obsoleteShows.length) {
@@ -559,7 +604,7 @@ function subscribeToData() {
     renderTeam();
     renderAdminAvailabilityBoard();
     renderWeekBuilder();
-  }, error => toast(readableError(error))));
+  });
 
   // Старые локальные наброски больше не переносим в облако.
 }
@@ -690,11 +735,19 @@ function renderCalendar() {
     element.className = `day ${index === 0 ? 'today' : ''}`;
     element.dataset.date = key;
     element.dataset.status = availability?.status || 'none';
+    const off = !rehearsalDay(key) && !daySlots.length;
     const rangeLabel = formatIntervals(availability);
     const status = availability
       ? `<div class="status-pill status-${availability.status}">${labels[availability.status]}${rangeLabel ? `<small>${rangeLabel}</small>` : ''}</div>`
       : '<div class="status-pill status-none">+ отметить</div>';
     element.innerHTML = `<div class="day-head"><span class="weekday">${ruDays[date.getDay()]}</span><span class="date-num">${date.getDate()}</span></div><button class="day-edit" aria-label="Точно настроить ${fmt(date)}" title="Точное редактирование">✎</button>${daySlots.length ? `<span class="slot-count">◴ ${daySlots.length} ${daySlots.length === 1 ? 'слот' : 'слота'}</span>` : ''}${status}`;
+    if (off) {
+      element.classList.add('day-off');
+      element.querySelector('.day-edit').remove();
+      element.querySelector('.status-pill').textContent = 'Выходной';
+      calendar.appendChild(element);
+      continue;
+    }
     element.onclick = event => {
       if (!event.target.closest('.day-edit')) cycleDay(key);
     };
@@ -739,7 +792,7 @@ function responseFor(slotId, userId) {
 }
 
 function minutesFromTime(value) {
-  if (!value) return null;
+  if (typeof value !== 'string' || !value) return null;
   const [hours, minutes] = value.split(':').map(Number);
   return Number.isFinite(hours) && Number.isFinite(minutes) ? hours * 60 + minutes : null;
 }
@@ -844,6 +897,7 @@ function nextBuilderTime(date) {
 
 async function createSlotFromPreset(preset) {
   if (!state.builderDate) state.builderDate = iso(builderWeekDates()[0]);
+  if (!rehearsalDay(state.builderDate)) return toast('Включите этот день в настройках сетки');
   const from = $('#builderTime').value || '14:00';
   const slotData = {
     title: preset.name,
@@ -884,10 +938,37 @@ function nextWeekAfterSunday() {
   });
 }
 
+const priorities = { high: 'Высокий', normal: 'Обычный', low: 'Низкий' };
+function weeklyTarget(preset) {
+  return Number.isInteger(preset.weeklyTarget) && preset.weeklyTarget >= 0 && preset.weeklyTarget <= 5 ? preset.weeklyTarget : 1;
+}
+function planLabel(preset) {
+  return weeklyTarget(preset) ? (priorities[preset.priority] || priorities.normal) + ' приоритет · ' + weeklyTarget(preset) + ' в неделю' : 'Только вручную';
+}
+function weekProposals(dates) {
+  const keys = dates.map(iso);
+  const proposals = [];
+  for (const preset of state.presets) {
+    const scheduled = state.slots.filter(slot => keys.includes(slot.date) && (slot.presetId === preset.id || (!slot.presetId && slot.title === preset.name)));
+    const taken = new Set(scheduled.map(slot => slot.date));
+    const remaining = weeklyTarget(preset) - scheduled.length;
+    for (let i = 0; i < remaining; i++) {
+      const best = proposalForPreset(preset, dates.filter(day => rehearsalDay(iso(day)) && !taken.has(iso(day))));
+      if (!best) break;
+      taken.add(best.date);
+      best.scheduled = scheduled.length;
+      best.rank += ({ high: 25, low: -15 }[preset.priority] || 0) + (remaining - i - 1) * 5;
+      proposals.push(best);
+    }
+  }
+  return proposals.sort((a, b) => b.rank - a.rank);
+}
+
 function proposalForPreset(preset, dates) {
-  const participants = state.profiles.filter(profile => !profile.disabled && (preset.participantIds || []).includes(profile.id));
+  const participants = state.profiles.filter(profile => isParticipant(profile) && !profile.disabled && (preset.participantIds || []).includes(profile.id));
   if (!participants.length) return null;
   const duration = Number(preset.duration || 60);
+  if (!dates.length) return null;
   const preferredStarts = ['16:00', '17:00', '18:00', '15:00', '14:00', '19:00', '13:00', '12:00', '11:00', '10:00', '20:00'];
   const today = new Date();
   today.setHours(12, 0, 0, 0);
@@ -907,26 +988,38 @@ function proposalForPreset(preset, dates) {
   const lastHistoricalDate = historicalDates[historicalDates.length - 1];
   const daysSinceLast = lastHistoricalDate ? Math.round((today - new Date(`${lastHistoricalDate}T12:00:00`)) / 86400000) : 21;
   let best = null;
-  dates.forEach(dateValue => preferredStarts.forEach(from => {
+  const weekSlots = state.slots.filter(slot => slot.date >= iso(today) && slot.date <= iso(dateAt(8)));
+  dates.forEach(dateValue => {
+    const key = iso(dateValue);
+    const starts = new Set(preferredStarts);
+    for (const item of state.allAvailability) {
+      if (item.date !== key || !participants.some(person => person.id === item.userId)) continue;
+      for (const interval of availabilityIntervals(item)) {
+        if (interval.from) starts.add(interval.from);
+      }
+    }
+    starts.forEach(from => {
     const date = iso(dateValue);
     const to = addMinutes(from, duration);
     const startMinutes = minutesFromTime(from);
     const endMinutes = minutesFromTime(to);
+    if (startMinutes < 600 || startMinutes > 1200 || endMinutes <= startMinutes) return;
+    let overlaps = false;
     const answers = participants.map(profile => {
-      const conflict = state.slots.some(slot => slot.date === date
+      const conflict = weekSlots.some(slot => slot.date === date
         && rawSlotParticipantIds(slot).includes(profile.id)
         && startMinutes < (minutesFromTime(slot.to) ?? 24 * 60)
         && endMinutes > (minutesFromTime(slot.from) ?? 0));
+      if (conflict) overlaps = true;
       return conflict ? 'busy' : effectiveSlotAnswer({ id: `proposal-${preset.id}-${date}-${from}`, date, from, to }, profile.id).status;
     });
     const free = answers.filter(status => status === 'free').length;
     const limited = answers.filter(status => status === 'limited').length;
     const busy = answers.filter(status => status === 'busy').length;
     const known = answers.filter(status => status !== 'none').length;
-    if (!known) return;
-    const available = free + limited;
-    const sameDayLoad = participants.reduce((sum, profile) => sum + state.slots.filter(slot => slot.date === date && rawSlotParticipantIds(slot).includes(profile.id)).length, 0);
-    const nearbyLoad = participants.reduce((sum, profile) => sum + state.slots.filter(slot => {
+    if (overlaps || !(free + limited)) return;
+    const sameDayLoad = participants.reduce((sum, profile) => sum + weekSlots.filter(slot => slot.date === date && rawSlotParticipantIds(slot).includes(profile.id)).length, 0);
+    const nearbyLoad = participants.reduce((sum, profile) => sum + weekSlots.filter(slot => {
       if (!rawSlotParticipantIds(slot).includes(profile.id)) return false;
       const distance = Math.abs((new Date(`${slot.date}T12:00:00`) - dateValue) / 86400000);
       return distance === 1;
@@ -939,7 +1032,8 @@ function proposalForPreset(preset, dates) {
     const score = availabilityScore + known * 2 + weekdayFit + timeFit - loadPenalty;
     const candidate = { preset, date, from, to, free, limited, busy, known, total: participants.length, score, sameDayLoad, weekdayFit, timeFit };
     if (!best || candidate.score > best.score) best = candidate;
-  }));
+    });
+  });
   if (!best) return null;
   const availableRatio = (best.free + best.limited * 0.6) / Math.max(1, best.total);
   best.rank = availableRatio * 100 + Math.min(21, daysSinceLast) * 0.7 - historicalSlots.length * 4;
@@ -963,14 +1057,15 @@ function renderSundayProposals() {
   }
   const dates = nextWeekAfterSunday();
   label.textContent = `${fmt(dates[0])} — ${fmt(dates[6])}`;
-  const weekKeys = dates.map(date => iso(date));
-  const usedPresetIds = new Set(state.slots.filter(slot => weekKeys.includes(slot.date)).map(slot => slot.presetId).filter(Boolean));
-  const proposals = state.presets.filter(preset => !usedPresetIds.has(preset.id)).map(preset => proposalForPreset(preset, dates)).filter(Boolean).sort((left, right) => right.rank - left.rank);
+  if (!['profiles', 'availability', 'slots', 'presets'].every(key => state.ready.has(key))) {
+    list.textContent = 'Ждём составы, расписание и отметки…';
+    return;
+  }
+  const proposals = weekProposals(dates);
   list.innerHTML = proposals.length ? proposals.map(proposal => {
-    const ready = proposal.free + proposal.limited;
     const history = proposal.historyCount ? `${proposal.historyCount} реп. за 3 недели · последняя ${proposal.daysSinceLast} дн. назад` : 'за 3 недели таких репетиций не было';
     const load = proposal.sameDayLoad ? `нагрузка в этот день: ${proposal.sameDayLoad}` : 'у состава нет других репетиций в этот день';
-    return `<article class="proposal-card"><strong>${proposal.preset.name}</strong><span>${niceDate(proposal.date)} · ${proposal.from}–${proposal.to}</span><small>${ready}/${proposal.total} доступны · отметились ${proposal.known}/${proposal.total}</small><small>${history}</small><small>${load}</small><button class="secondary" data-accept-proposal="${proposal.preset.id}" data-proposal-date="${proposal.date}" data-proposal-time="${proposal.from}">Добавить в сетку</button></article>`;
+    return `<article class="proposal-card"><strong>${proposal.preset.name}</strong><small>${planLabel(proposal.preset)} · в сетке: ${proposal.scheduled}</small><span>${niceDate(proposal.date)} · ${proposal.from}–${proposal.to}</span><small>${proposal.free}/${proposal.total} могут · частично: ${proposal.limited} · не могут: ${proposal.busy} · без ответа: ${proposal.total - proposal.known}</small><small>${history}</small><small>${load}</small><button class="secondary" data-accept-proposal="${proposal.preset.id}" data-proposal-date="${proposal.date}" data-proposal-time="${proposal.from}">Добавить в сетку</button></article>`;
   }).join('') : '<div class="proposal-empty">Пока нет предложений: участники ещё не отметили время или все пресеты уже стоят в сетке.</div>';
   $$('[data-accept-proposal]').forEach(button => {
     button.onclick = async () => {
@@ -985,11 +1080,29 @@ function renderSundayProposals() {
   });
 }
 
+const daySwitches = { 4: $('#allowThursday'), 0: $('#allowSunday') };
+for (const [day, input] of Object.entries(daySwitches)) {
+  input.onchange = async () => {
+    if (!isAdmin() || !state.ready.has('profiles')) return;
+    try {
+      await setDoc(doc(db, 'profiles', BOOTSTRAP_ADMIN_UID), { rehearsalDays: { [day]: input.checked } }, { merge: true });
+    } catch (error) {
+      input.checked = !!state.extraDays[day];
+      toast(readableError(error));
+    }
+  };
+}
+
 function renderWeekBuilder() {
   if (!isAdmin() || !$('#weekBuilder')) return;
+  for (const [day, input] of Object.entries(daySwitches)) {
+    input.checked = !!state.extraDays[day];
+    input.disabled = !state.ready.has('profiles');
+  }
   renderSundayProposals();
   const dates = builderWeekDates();
-  if (!state.builderDate || !dates.some(date => iso(date) === state.builderDate)) {
+  if (!state.builderDate || !dates.some(date => iso(date) === state.builderDate)
+      || (!rehearsalDay(state.builderDate) && !state.slots.some(slot => slot.date === state.builderDate))) {
     state.builderDate = iso(dates[0]);
     $('#builderTime').value = nextBuilderTime(state.builderDate);
   }
@@ -997,7 +1110,8 @@ function renderWeekBuilder() {
   $('#builderDays').innerHTML = dates.map(date => {
     const key = iso(date);
     const count = state.slots.filter(slot => slot.date === key).length;
-    return `<button class="builder-day ${state.builderDate === key ? 'active' : ''}" data-builder-date="${key}"><span>${ruDays[date.getDay()]}</span><strong>${date.getDate()}</strong><b>${count ? `${count} блок.` : 'пусто'}</b></button>`;
+    const off = !rehearsalDay(key);
+    return `<button ${off && !count ? 'disabled' : ''} class="builder-day ${state.builderDate === key ? 'active' : ''}" data-builder-date="${key}"><span>${ruDays[date.getDay()]}</span><strong>${date.getDate()}</strong><b>${count ? `${count} блок.` : off ? 'выкл.' : 'пусто'}</b></button>`;
   }).join('');
   $$('[data-builder-date]').forEach(button => {
     button.onclick = () => {
@@ -1008,10 +1122,10 @@ function renderWeekBuilder() {
   });
 
   const weekKeys = currentBuilderWeekKeys();
-  const usedIds = new Set(state.slots.filter(slot => weekKeys.includes(slot.date)).map(slot => slot.presetId).filter(Boolean));
+  const usedIds = new Set(state.presets.filter(p => state.slots.filter(slot => weekKeys.includes(slot.date) && slot.presetId === p.id).length >= Math.max(1, weeklyTarget(p))).map(p => p.id));
   const unused = state.presets.filter(preset => !usedIds.has(preset.id));
   const used = state.presets.filter(preset => usedIds.has(preset.id));
-  const presetCard = preset => `<article class="preset-card ${usedIds.has(preset.id) ? 'used' : ''}" data-use-preset="${preset.id}"><button class="preset-edit" data-edit-preset="${preset.id}" aria-label="Редактировать ${preset.name}">✎</button><strong>${preset.name}</strong><span>${preset.duration} мин · ${(preset.participantIds || []).length} чел.</span><span>${preset.place || 'Место не задано'}</span></article>`;
+  const presetCard = preset => `<article class="preset-card ${usedIds.has(preset.id) ? 'used' : ''}" data-use-preset="${preset.id}"><button class="preset-edit" data-edit-preset="${preset.id}" aria-label="Редактировать ${preset.name}">✎</button><strong>${preset.name}</strong><span>${preset.duration} мин · ${(preset.participantIds || []).length} чел.</span><span>${preset.place || 'Место не задано'}</span><span>${planLabel(preset)}</span></article>`;
   $('#presetShelf').innerHTML = `${unused.map(presetCard).join('')}${used.length ? `<div class="preset-divider">Уже использованы на этой неделе</div>${used.map(presetCard).join('')}` : ''}`;
   $$('[data-use-preset]').forEach(card => {
     card.onclick = event => {
@@ -1051,6 +1165,8 @@ function openPresetModal(presetId = null) {
   $('#presetModalTitle').textContent = preset ? 'Изменить пресет' : 'Новый пресет';
   $('#presetName').value = preset?.name || '';
   $('#presetDuration').value = String(preset?.duration || 60);
+  $('#presetPriority').value = priorities[preset?.priority] ? preset.priority : 'normal';
+  $('#presetFrequency').value = String(weeklyTarget(preset || {}));
   $('#presetPlace').value = preset?.place || '';
   $('#presetProduction').innerHTML = ['Общее', ...shows.map(show => show.name)].map(name => `<option>${name}</option>`).join('');
   $('#presetProduction').value = preset?.production || 'Общее';
@@ -1173,11 +1289,15 @@ function updateSlotBadge() {
 function renderPendingPeople() {
   const container = $('#pendingPeople');
   if (!container || !isAdmin()) return;
+  if (!['profiles', 'availability', 'slots', 'responses'].every(key => state.ready.has(key))) {
+    container.textContent = 'Ожидаем данные из облака…';
+    return;
+  }
   const dates = Array.from({ length: 14 }, (_, index) => iso(dateAt(index)));
   const endDate = dates[dates.length - 1];
   const startDate = dates[0];
   const people = state.profiles.filter(profile => isParticipant(profile) && !profile.disabled && profile.email).map(profile => {
-    const missingDays = dates.filter(date => !state.allAvailability.some(item => item.userId === profile.id && item.date === date)).length;
+    const missingDays = dates.filter(rehearsalDay).filter(date => !state.allAvailability.some(item => item.userId === profile.id && item.date === date)).length;
     const relevantSlots = state.slots.filter(slot => slot.date >= startDate && slot.date <= endDate && rawSlotParticipantIds(slot).includes(profile.id));
     const pendingSlots = relevantSlots.filter(slot => effectiveSlotAnswer(slot, profile.id).status === 'none');
     return { profile, missingDays, pendingSlots };
@@ -1188,6 +1308,11 @@ function renderPendingPeople() {
 function renderMatches() {
   if (!$('#matchList')) return;
   renderPendingPeople();
+  if (isAdmin() && !['profiles', 'availability', 'slots', 'responses'].every(key => state.ready.has(key))) {
+    $('#matchSummary').textContent = '';
+    $('#matchList').textContent = '';
+    return;
+  }
   const ranked = state.slots.filter(inPlanningHorizon).map(slot => {
     const participants = slotParticipants(slot);
     const responses = participants.map(profile => effectiveSlotAnswer(slot, profile.id)).filter(response => response.status !== 'none');
@@ -1217,13 +1342,18 @@ function renderAdminAvailabilityBoard() {
   const board = $('#adminAvailabilityBoard');
   const hints = $('#castFreeHints');
   if (!board || !hints || !isAdmin()) return;
+  if (!state.ready.has('availability') || !state.ready.has('profiles')) {
+    board.textContent = 'Ожидаем отметки из облака…';
+    hints.textContent = '';
+    return;
+  }
   const dates = Array.from({ length: 14 }, (_, index) => iso(dateAt(index)));
   const participants = state.profiles.filter(profile => isParticipant(profile) && !profile.disabled);
   const statusFor = (userId, date) => state.allAvailability.find(item => item.userId === userId && item.date === date);
   const symbols = { free: '✓', limited: '~', busy: '×', none: '·' };
   const words = { free: 'свободен', limited: 'частично', busy: 'занят', none: 'не отмечено' };
   const timeToMinutes = value => {
-    if (!value) return null;
+    if (typeof value !== 'string' || !value) return null;
     const [hours, minutes] = value.split(':').map(Number);
     return hours * 60 + minutes;
   };
@@ -1250,7 +1380,7 @@ function renderAdminAvailabilityBoard() {
     ...state.presets.map(preset => ({ name: preset.name, people: participants.filter(profile => (preset.participantIds || []).includes(profile.id)) }))
   ].filter(group => group.people.length);
   const intersections = [];
-  groups.forEach(group => dates.forEach(date => {
+  groups.forEach(group => dates.filter(rehearsalDay).forEach(date => {
     const windows = commonWindow(group.people, date);
     if (windows.length) intersections.push({ ...group, date, windows });
   }));
@@ -1353,11 +1483,11 @@ function renderTeam() {
   $('#teamTable').innerHTML = profiles.map(profile => {
     const initials = profile.name.split(' ').map(part => part[0]).slice(0, 2).join('');
     const actions = state.adminView && profile.id !== state.profile?.id ? `<div class="member-actions"><button class="small-action" data-manage-user="${profile.id}">Управлять</button>${profile.disabled ? '<span class="access-status">Отключён</span>' : ''}</div>` : '';
-    const days = Array.from({ length: 14 }, (_, index) => iso(dateAt(index)));
+    const days = Array.from({ length: 14 }, (_, index) => iso(dateAt(index))).filter(rehearsalDay);
     const statuses = days.map(date => state.allAvailability.find(item => item.userId === profile.id && item.date === date)?.status || 'none');
     const marked = statuses.filter(status => status !== 'none').length;
     const busy = statuses.filter(status => status === 'busy').length;
-    const availability = `<div class="availability-strip" title="Отмечено ${marked} из 14 дней">${statuses.map((status, index) => `<i class="${status}" title="${niceDate(days[index])}: ${{ free: 'свободен', limited: 'ограничения', busy: 'не может', none: 'нет ответа' }[status]}"></i>`).join('')}</div><small class="availability-caption">${marked}/14 отмечено${busy ? ` · ${busy} не может` : ''}</small>`;
+    const availability = !state.ready.has('availability') ? 'Загрузка отметок…' : `<div class="availability-strip" title="Отмечено ${marked} из ${days.length} дней">${statuses.map((status, index) => `<i class="${status}" title="${niceDate(days[index])}: ${{ free: 'свободен', limited: 'ограничения', busy: 'не может', none: 'нет ответа' }[status]}"></i>`).join('')}</div><small class="availability-caption">${marked}/${days.length} отмечено${busy ? ` · ${busy} не может` : ''}</small>`;
     const sharedSlots = sharedSlotsWith(profile.id).filter(slot => slot.date >= today).sort((left, right) => `${left.date}${left.from}`.localeCompare(`${right.date}${right.from}`)).slice(0, 3);
     const shared = sharedSlots.length ? `<div class="shared-rehearsals">${sharedSlots.map(slot => `<span><b>${slot.from}</b> ${niceDate(slot.date)}<small> · ${slot.title}</small></span>`).join('')}</div>` : '<small class="availability-caption">Общие репетиции остались в архиве</small>';
     return `<tr class="${profile.disabled ? 'access-disabled' : ''}"><td><div class="person"><span class="mini-avatar">${initials}</span><span><strong>${profile.name}</strong><br><small>${profile.pending ? 'Заготовка' : profile.role === 'admin' ? 'Администратор' : 'Участник'}</small></span></div></td><td>${(profile.shows || []).join(', ') || 'Пока не назначен'}</td><td>${admin ? availability : shared}</td><td class="admin-only">${actions}</td></tr>`;
@@ -1555,6 +1685,8 @@ $('#savePreset').onclick = async () => {
   const presetData = {
     name,
     duration: Number($('#presetDuration').value),
+    priority: $('#presetPriority').value,
+    weeklyTarget: Number($('#presetFrequency').value),
     place: $('#presetPlace').value.trim() || 'Место уточняется',
     production: $('#presetProduction').value,
     participantIds: [...$('#presetPeople').querySelectorAll('input:checked')].map(input => input.value)
@@ -1704,6 +1836,7 @@ $('#copyWeek').onclick = async () => {
   for (let index = 0; index < 7; index += 1) {
     const source = state.availability[iso(dateAt(index))];
     const targetDate = iso(dateAt(index + 7));
+    if (!rehearsalDay(targetDate) || (!source && !state.availability[targetDate])) continue;
     const targetRef = doc(db, 'availability', `${state.firebaseUser.uid}_${targetDate}`);
     if (source) {
       batch.set(targetRef, {
@@ -1791,6 +1924,7 @@ $('#saveSlot').onclick = async () => {
   const existingId = $('#slotModal').dataset.slotId;
   const title = $('#slotTitle').value.trim();
   const date = $('#slotDate').value;
+  if (!rehearsalDay(date) && !state.slots.some(slot => slot.id === existingId && slot.date === date)) return toast('Этот день выключен в настройках сетки');
   if (!title || !date) {
     toast('Добавьте название и дату');
     return;
@@ -2007,6 +2141,10 @@ onAuthStateChanged(auth, async user => {
   clearSubscriptions();
   clearInterval(state.reminderTimer);
   state.reminderTimer = null;
+  state.ready.clear();
+  failures.clear();
+  state.extraDays = {};
+  state.presets = [];
   state.firebaseUser = user;
   state.profile = null;
   state.profiles = [];
@@ -2025,7 +2163,10 @@ onAuthStateChanged(auth, async user => {
     return;
   }
   try {
-    state.profile = await ensureProfile(user);
+    syncNotice();
+    const profile = await ensureProfile(user);
+    if (state.firebaseUser !== user) return;
+    state.profile = profile;
     if (state.profile.disabled) {
       toast('Доступ к сайту отключён администратором');
       await signOut(auth);
@@ -2035,14 +2176,21 @@ onAuthStateChanged(auth, async user => {
     subscribeToData();
     state.reminderTimer = setInterval(checkSlotReminders, 5 * 60 * 1000);
   } catch (error) {
-    loadLocalFallback(user);
-    showApp();
-    renderAll();
-    toast('Облачная база закрыта — работает локальный режим');
+    if (state.firebaseUser !== user) return;
+    showAuth();
+    setAuthMessage('login', 'Не удалось загрузить профиль. ' + readableError(error) + '. Обновите страницу для повторной попытки.');
+    console.error(error);
   }
 });
 
 notificationRegistration();
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state.firebaseUser) checkSlotReminders();
+  if (document.visibilityState !== 'visible' || !state.profile) return;
+  if (state.syncDate !== iso(dateAt(0))) {
+    state.ready.clear();
+    syncNotice();
+    subscribeToData();
+    renderAll();
+  }
+  checkSlotReminders();
 });
